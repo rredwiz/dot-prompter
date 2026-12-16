@@ -7,7 +7,7 @@ A small Windows app that keeps sending a message to Dot (or any chat) in the Cha
 ## Use
 
 1. Install the ChatGPT desktop app from the Microsoft Store.
-2. Double-click `Start-AutoPrompter.vbs`.
+2. Double-click `Add-Shortcuts.vbs` once, then open **Dot Prompter** from your desktop or the Start menu. Run it again if you move this folder.
 3. Type your message, set the chat name and the shortest and longest wait in minutes, and press **Start**.
 
 Closing the window keeps it running in the tray. Right-click the tray icon to quit. **Start with Windows** opens it at login and resumes the accounts that were running.
@@ -15,6 +15,10 @@ Closing the window keeps it running in the tray. Right-click the tray icon to qu
 ### More accounts
 
 "My account" is your normal ChatGPT app. Press **Add account** for each other person: a separate ChatGPT window opens, they sign in once, and it stays signed in. Sign in to one new account at a time. Every account has its own message, chat, waits and Start button, and **Open ChatGPT** shows its window.
+
+### Default message
+
+New accounts start with the default message. If you change or delete it, press **Default** to put it back. To change the default itself, edit `message` under `$AccountDefaults` in `AutoPrompter.ps1`.
 
 ### Different wording
 

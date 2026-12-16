@@ -31,6 +31,9 @@ $script:Swaps = @{
     'reply with'          = @('respond with', 'answer with', 'send back')
     'let me know'         = @('tell me')
     'as soon as possible' = @('as soon as you can', 'ASAP')
+    'keep all six sub-agents running' = @('have all six sub-agents running', 'make sure all six sub-agents are running', 'keep all six of your sub-agents running')
+    'do not reply to this message'    = @("don't reply to this message", 'no reply to this message', 'please do not reply to this message')
+    'stay completely silent'          = @('stay fully silent', 'just stay silent', 'remain completely silent')
     'right now'           = @('now', 'right away', 'straight away')
 }
 
@@ -68,7 +71,8 @@ function New-MessageVariant([string]$template, [string]$chat, [bool]$autoVary) {
 
     $opener = ''; $closer = ''
     if ($script:Rng.NextDouble() -lt 0.8) { $opener = Get-RandomItem $script:Openers }
-    if ($script:Rng.NextDouble() -lt 0.7) { $closer = Get-RandomItem $script:Closers }
+    # A message that already signs off keeps its own ending.
+    if ($text -notmatch '(?i)\b(great work|thanks|thank you)[.!]*$' -and $script:Rng.NextDouble() -lt 0.7) { $closer = Get-RandomItem $script:Closers }
     if (-not $chat) { $opener = $opener.Replace(' {chat}', ''); $closer = $closer.Replace(' {chat}', '') }
 
     if ($opener) { $text = $opener.Replace('{chat}', $chat) + ' ' + (Set-FirstUpper $text) }

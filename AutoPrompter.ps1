@@ -86,7 +86,7 @@ public static class AP {
 $AccountDefaults = [ordered]@{
     name       = 'My account'
     profile    = ''
-    message    = 'Reminder check: have the cats been fed, and has Grandma been checked on? Reply with a short status.'
+    message    = 'Keep all six sub-agents running on 6.3 Astra persistent mode. Do not reply to this message, stay completely silent. Great work!'   # what the Default button restores
     autoVary   = $true
     target     = 'Dot'
     minMinutes = 25
@@ -339,12 +339,11 @@ if ($PSBoundParameters.ContainsKey('SendOnce')) {
 
 # ---------------------------------------------------------------- single instance
 
+# Opening the app again just shows the window of the one already running.
 $createdNew = $false
 $mutex = New-Object System.Threading.Mutex($true, 'Local\ChatGPTAutoPrompter', [ref]$createdNew)
-if (-not $createdNew) {
-    [void][System.Windows.Forms.MessageBox]::Show('Dot Prompter is already running (check the tray, near the clock).', $AppName)
-    exit 0
-}
+$showSignal = New-Object System.Threading.EventWaitHandle($false, 'AutoReset', 'Local\DotPrompterShow')
+if (-not $createdNew) { [void]$showSignal.Set(); exit 0 }
 
 # ---------------------------------------------------------------- startup shortcut
 
@@ -387,18 +386,7 @@ foreach ($m in [regex]::Matches($xaml, 'x:Name="(\w+)"')) {
 }
 $ui.StartupCheck.IsChecked = $cfg.startWithWindows
 
-# ---- icon: a white arrow on a blue disc
-$bmp = New-Object System.Drawing.Bitmap(32, 32)
-$g = [System.Drawing.Graphics]::FromImage($bmp)
-$g.SmoothingMode = 'AntiAlias'
-$g.FillEllipse((New-Object System.Drawing.SolidBrush([System.Drawing.ColorTranslator]::FromHtml('#03a4f2'))), 1, 1, 30, 30)
-$pen = New-Object System.Drawing.Pen([System.Drawing.Color]::White, 3)
-$pen.StartCap = 'Round'; $pen.EndCap = 'Round'; $pen.LineJoin = 'Round'
-$g.DrawLine($pen, 16, 23, 16, 10)
-$g.DrawLine($pen, 10, 15, 16, 9)
-$g.DrawLine($pen, 22, 15, 16, 9)
-$g.Dispose()
-$icon = [System.Drawing.Icon]::FromHandle($bmp.GetHicon())
+$icon = New-Object System.Drawing.Icon((Join-Path $AppDir 'icon.ico'), 32, 32)
 $window.Icon = [System.Windows.Interop.Imaging]::CreateBitmapSourceFromHIcon($icon.Handle, [System.Windows.Int32Rect]::Empty, [System.Windows.Media.Imaging.BitmapSizeOptions]::FromEmptyOptions())
 
 # ---- tray
@@ -580,7 +568,7 @@ function Add-Account([string]$name) {
     $from = $script:Current
     $acc = New-Account @{
         name = $name; profile = [guid]::NewGuid().ToString('N').Substring(0, 12)
-        message = $from.message; autoVary = $from.autoVary; target = $from.target
+        autoVary = $from.autoVary; target = $from.target
         minMinutes = $from.minMinutes; maxMinutes = $from.maxMinutes
     }
     [void]$cfg.accounts.Add($acc)
@@ -665,6 +653,12 @@ $ui.StopAllButton.Add_Click({ Set-AllActive $false })
 $ui.StartButton.Add_Click({ Set-Active $script:Current (-not $script:Current.active) })
 $ui.SendButton.Add_Click({ Do-Send $script:Current })
 $ui.OpenButton.Add_Click({ try { Show-ChatGPT $script:Current } catch { Add-Entry $script:Current 'error' $_.Exception.Message } })
+$ui.DefaultButton.Add_Click({
+    # Replacing the selection, rather than setting Text, keeps Ctrl+Z working.
+    $ui.MessageBox.SelectAll()
+    $ui.MessageBox.SelectedText = $AccountDefaults.message
+    $ui.MessageBox.Select($ui.MessageBox.Text.Length, 0)
+})
 $ui.ExamplesButton.Add_Click({
     $acc = $script:Current
     $samples = 1..4 | ForEach-Object { New-MessageVariant $acc.message $acc.target.Trim() $acc.autoVary }
@@ -720,6 +714,7 @@ $app.Add_DispatcherUnhandledException({ param($s, $e) $e.Handled = $true; Write-
 $timer = New-Object System.Windows.Threading.DispatcherTimer
 $timer.Interval = [timespan]::FromSeconds(1)
 $timer.Add_Tick({
+    if ($showSignal.WaitOne(0)) { Show-Window }
     if ($script:Sending) { return }
     if ($script:Quitting) { Close-App; return }
     if ($script:Dirty) { $script:Dirty = $false; Save-Config $cfg }

@@ -1,7 +1,7 @@
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
-        Title="Dot Prompter" Width="1060" Height="740" MinWidth="900" MinHeight="600"
+        Title="Dot Prompter" Width="1140" Height="740" MinWidth="900" MinHeight="600"
         WindowStartupLocation="CenterScreen" Background="#0d0d0d" Foreground="White"
         FontSize="15" UseLayoutRounding="True">
   <!-- Look based on the ChatGPT phone app. The font (Roboto) is set in AutoPrompter.ps1. -->
@@ -192,6 +192,7 @@
                 </StackPanel>
                 <CheckBox x:Name="VaryCheck" Content="Reword each time" Margin="0,3,6,3" VerticalAlignment="Center"/>
                 <Button x:Name="ExamplesButton" Content="Examples" Height="34" Padding="12,0" Foreground="{StaticResource Blue}"/>
+                <Button x:Name="DefaultButton" Content="Default" Height="34" Padding="12,0" Foreground="{StaticResource Blue}" ToolTip="Put the default message back (Ctrl+Z undoes it)"/>
               </WrapPanel>
             </DockPanel>
           </StackPanel>
