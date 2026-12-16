@@ -1,4 +1,4 @@
-' Launches ChatGPT Auto Prompter without a console window.
+' Launches Dot Prompter without a console window.
 ' Double-click to open. Pass -AutoStart to begin sending right away (used by the startup shortcut).
 Set fso = CreateObject("Scripting.FileSystemObject")
 dir = fso.GetParentFolderName(WScript.ScriptFullName)

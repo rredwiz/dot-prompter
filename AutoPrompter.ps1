@@ -1,12 +1,15 @@
-# ChatGPT Auto Prompter
-# Repeatedly sends one custom message to a chat (e.g. "Dot") in the ChatGPT desktop app.
+# Dot Prompter
+# Repeatedly sends a message to a chat (e.g. "Dot") in the ChatGPT desktop app, for one or more accounts.
+# Each extra account gets its own copy of the app with its own saved sign-in, so all stay signed in at once.
 # Windows PowerShell 5.1, no extra installs. Launch with Start-AutoPrompter.vbs (no console window).
 #
 #   -SendOnce "text"   send a single message and exit (for testing)
-#   -AutoStart         start sending immediately (used by the Windows startup shortcut)
+#   -Account "name"    which account -SendOnce uses (default: the first one)
+#   -AutoStart         resume the accounts that were running (used by the Windows startup shortcut)
 
 param(
     [string]$SendOnce,
+    [string]$Account,
     [switch]$AutoStart
 )
 
@@ -14,16 +17,19 @@ $ErrorActionPreference = 'Stop'
 $AppDir     = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ConfigPath = Join-Path $AppDir 'config.json'
 $LogPath    = Join-Path $AppDir 'prompter.log'
-$AppName    = 'ChatGPT Auto Prompter'
+$AppName    = 'Dot Prompter'
 
-Add-Type -AssemblyName System.Windows.Forms, System.Drawing, UIAutomationClient, UIAutomationTypes
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing, UIAutomationClient, UIAutomationTypes, WindowsBase
+. (Join-Path $AppDir 'Variations.ps1')
 
 Add-Type @"
 using System;
+using System.IO;
 using System.Runtime.InteropServices;
 public static class AP {
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern int SetCurrentProcessExplicitAppUserModelID(string id);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
@@ -50,6 +56,16 @@ public static class AP {
         return GetForegroundWindow() == h;
     }
 
+    // Handles read-only files and very long paths, and removes links without following them.
+    public static void DeleteTree(string dir) {
+        foreach (string f in Directory.GetFiles(dir)) { File.SetAttributes(f, FileAttributes.Normal); File.Delete(f); }
+        foreach (string d in Directory.GetDirectories(dir)) {
+            if ((File.GetAttributes(d) & FileAttributes.ReparsePoint) != 0) Directory.Delete(d); else DeleteTree(d);
+        }
+        File.SetAttributes(dir, FileAttributes.Normal);
+        Directory.Delete(dir);
+    }
+
     public static void Click(int x, int y) {
         POINT old; GetCursorPos(out old);
         SetCursorPos(x, y);
@@ -65,40 +81,83 @@ public static class AP {
 
 # ---------------------------------------------------------------- config + log
 
-$DefaultConfig = [ordered]@{
-    message          = 'Reminder check: have the cats been fed, and has Grandma been checked on? Reply with a short status.'
-    target           = 'Dot'
-    intervalMinutes  = 30
-    startWithWindows = $false
-    autoRunOnOpen    = $false
+# An account with an empty profile is the normal ChatGPT app. Any other profile is a folder name
+# under accountsFolder holding that account's own app data and sign-in.
+$AccountDefaults = [ordered]@{
+    name       = 'My account'
+    profile    = ''
+    message    = 'Keep all six sub-agents running on 6.3 Astra persistent mode. Do not reply to this message, stay completely silent. Great work!'   # what the Default button restores
+    autoVary   = $true
+    target     = 'Dot'
+    minMinutes = 25
+    maxMinutes = 35
+    running    = $false
+}
+
+function Limit-Minutes($n) { return [int][math]::Max(1, [math]::Min(1440, [int]$n)) }
+
+function New-Account($values) {
+    $acc = [ordered]@{}
+    foreach ($k in $AccountDefaults.Keys) {
+        $acc[$k] = $AccountDefaults[$k]
+        if ($null -ne $values.$k) { $acc[$k] = $values.$k }
+    }
+    $acc.minMinutes = Limit-Minutes $acc.minMinutes
+    $acc.maxMinutes = [math]::Max($acc.minMinutes, (Limit-Minutes $acc.maxMinutes))
+    # Not saved:
+    $acc.active   = $false
+    $acc.nextSend = [datetime]::MaxValue
+    $acc.note     = ''
+    $acc.recent   = New-Object 'System.Collections.Generic.List[string]'
+    $acc.history  = New-Object 'System.Collections.Generic.List[object]'
+    return [pscustomobject]$acc
 }
 
 function Load-Config {
-    $cfg = [ordered]@{}
-    foreach ($k in @($DefaultConfig.Keys)) { $cfg[$k] = $DefaultConfig[$k] }
-    if (Test-Path $ConfigPath) {
-        try {
-            $saved = Get-Content $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
-            foreach ($k in @($DefaultConfig.Keys)) {
-                if ($null -ne $saved.$k) { $cfg[$k] = $saved.$k }
-            }
-        } catch { }
+    $cfg = [pscustomobject]@{
+        # Not under AppData: Windows redirects the ChatGPT app's files there, so Remove would miss them.
+        accountsFolder   = Join-Path $env:USERPROFILE 'DotPrompter\accounts'
+        startWithWindows = $false
+        accounts         = New-Object System.Collections.ArrayList
     }
+    $saved = $null
+    if (Test-Path $ConfigPath) {
+        try { $saved = Get-Content $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json }
+        catch {
+            # Keep the unreadable file: it is the only record of which folder belongs to whom.
+            Copy-Item $ConfigPath "$ConfigPath.broken" -Force
+        }
+    }
+    if ($saved) {
+        if ($saved.accountsFolder) { $cfg.accountsFolder = $saved.accountsFolder }
+        $cfg.startWithWindows = [bool]$saved.startWithWindows
+        if ($saved.accounts) {
+            foreach ($a in $saved.accounts) { [void]$cfg.accounts.Add((New-Account $a)) }
+        } elseif ($saved.message) {
+            # Settings from before there were multiple accounts: the old interval becomes the shortest wait.
+            [void]$cfg.accounts.Add((New-Account @{
+                message = $saved.message; target = $saved.target
+                minMinutes = $saved.intervalMinutes; maxMinutes = [int]$saved.intervalMinutes + 5
+                running = [bool]$saved.autoRunOnOpen
+            }))
+        }
+    }
+    if ($cfg.accounts.Count -eq 0) { [void]$cfg.accounts.Add((New-Account @{})) }
     return $cfg
 }
 
 function Save-Config($cfg) {
-    ($cfg | ConvertTo-Json) | Set-Content -Path $ConfigPath -Encoding UTF8
+    $out = [ordered]@{
+        accountsFolder   = $cfg.accountsFolder
+        startWithWindows = $cfg.startWithWindows
+        accounts         = @($cfg.accounts | Select-Object @($AccountDefaults.Keys))
+    }
+    ($out | ConvertTo-Json -Depth 4) | Set-Content -Path $ConfigPath -Encoding UTF8
 }
 
-$script:LogBox = $null
 function Write-Log([string]$text) {
     $line = '{0}  {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $text
     try { Add-Content -Path $LogPath -Value $line -Encoding UTF8 } catch { }
-    if ($script:LogBox) {
-        $script:LogBox.Items.Insert(0, $line)
-        while ($script:LogBox.Items.Count -gt 300) { $script:LogBox.Items.RemoveAt($script:LogBox.Items.Count - 1) }
-    }
 }
 
 # ---------------------------------------------------------------- automation
@@ -120,11 +179,76 @@ function Find-Element($root, $cond, [int]$tries = 6) {
     return $null
 }
 
-function Get-ChatGPTWindow {
-    $p = Get-Process -Name ChatGPT -ErrorAction SilentlyContinue |
-         Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } | Select-Object -First 1
-    if ($p) { return $p.MainWindowHandle }
-    return [IntPtr]::Zero
+function Wait-Ui([int]$ms) {
+    $until = (Get-Date).AddMilliseconds($ms)
+    while ((Get-Date) -lt $until) {
+        [System.Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke([action]{}, 'Background')   # keeps the window alive
+        Start-Sleep -Milliseconds 50
+    }
+}
+
+function Get-ProfileDir($acc) {
+    if (-not $acc.profile) { return '' }
+    return Join-Path $cfg.accountsFolder $acc.profile
+}
+
+function Get-ChatGPTProcess($acc) {
+    # Match on the data folder in the command line so a message can never go to someone else's window.
+    $dir = Get-ProfileDir $acc
+    foreach ($p in Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe' OR Name='chatgpt-desktop.exe'") {
+        if (-not $p.CommandLine -or $p.CommandLine -match '\s--type=') { continue }
+        $m = [regex]::Match($p.CommandLine, '--user-data-dir="?([^"]+)')
+        if ($m.Groups[1].Value.Trim() -eq $dir) {
+            $proc = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
+            if ($proc) { return $proc }
+        }
+    }
+    return $null
+}
+
+function Open-ChatGPT($acc) {
+    # The main app has to open the way the Start menu does it; the alias below would make a second copy of it.
+    $dir = Get-ProfileDir $acc
+    if (-not $dir) { Start-Process 'shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!App'; return }
+
+    # Extra copies go through the app's registered alias: starting ChatGPT.exe directly makes them freeze.
+    $alias = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\chatgpt-desktop.exe'
+    if (-not (Test-Path $alias)) { throw 'The ChatGPT desktop app is not installed (get it from the Microsoft Store).' }
+    $codexHome = Join-Path $dir 'codex-home'
+    New-Item -ItemType Directory -Force -Path $codexHome | Out-Null
+    $oldHome = $env:CODEX_HOME
+    try {
+        $env:CODEX_ELECTRON_USER_DATA_PATH = $dir
+        $env:CODEX_HOME = $codexHome
+        Start-Process -FilePath $alias -ArgumentList "--user-data-dir=`"$dir`" --force-renderer-accessibility"
+    } finally {
+        $env:CODEX_ELECTRON_USER_DATA_PATH = $null
+        $env:CODEX_HOME = $oldHome
+    }
+}
+
+function Show-ChatGPT($acc) {
+    $p = Get-ChatGPTProcess $acc
+    if ($p -and $p.MainWindowHandle -ne [IntPtr]::Zero) { [void][AP]::Focus($p.MainWindowHandle) } else { Open-ChatGPT $acc }
+}
+
+function Get-ChatGPTWindow($acc) {
+    $p = Get-ChatGPTProcess $acc
+    if ($p -and $p.MainWindowHandle -ne [IntPtr]::Zero) {
+        if (-not $p.Responding) { throw "$($acc.name)'s ChatGPT is not responding." }
+        return $p.MainWindowHandle
+    }
+    # Closed, or hidden in the tray: opening it again brings the window back.
+    Open-ChatGPT $acc
+    for ($i = 0; $i -lt 45; $i++) {
+        Wait-Ui 1000
+        $p = Get-ChatGPTProcess $acc
+        if ($p -and $p.MainWindowHandle -ne [IntPtr]::Zero -and $p.Responding) {
+            Wait-Ui 8000   # let it finish loading the sidebar
+            return $p.MainWindowHandle
+        }
+    }
+    throw "$($acc.name)'s ChatGPT did not open."
 }
 
 function Get-ClipboardTextSafe {
@@ -132,13 +256,12 @@ function Get-ClipboardTextSafe {
     return $null
 }
 
-function Send-Prompt([string]$message, [string]$target) {
+function Send-Prompt($acc, [string]$message) {
+    $target = $acc.target.Trim()
     if ([string]::IsNullOrWhiteSpace($message)) { throw 'The message is empty.' }
 
-    $hwnd = Get-ChatGPTWindow
-    if ($hwnd -eq [IntPtr]::Zero) { throw 'ChatGPT app is not open (or its window is closed to the tray). Open it and try again.' }
-
     $prevFg       = [AP]::GetForegroundWindow()
+    $hwnd         = Get-ChatGPTWindow $acc
     $wasMinimized = [AP]::IsIconic($hwnd)
     $clipBackup   = Get-ClipboardTextSafe
 
@@ -150,7 +273,7 @@ function Send-Prompt([string]$message, [string]$target) {
         # 1. Open the target chat from the sidebar (e.g. "Dot").
         if (-not [string]::IsNullOrWhiteSpace($target)) {
             $item = Find-Element $root (And-Cond (New-Cond $UIA::ControlTypeProperty $CT::ListItem) (New-Cond $UIA::NameProperty $target))
-            if (-not $item) { throw "Couldn't find '$target' in the ChatGPT sidebar." }
+            if (-not $item) { throw "Couldn't find '$target' in $($acc.name)'s ChatGPT sidebar. Is that account signed in?" }
             $btn = $item.FindFirst($Scope::Descendants, (New-Cond $UIA::ControlTypeProperty $CT::Button))
             if (-not $btn) { $btn = $item }
             $inv = $null
@@ -178,7 +301,7 @@ function Send-Prompt([string]$message, [string]$target) {
         $focused = $UIA::FocusedElement
         if (-not $focused -or -not $focused.Current.ClassName.Contains('ProseMirror')) { throw 'Message box did not take focus; nothing was sent.' }
 
-        # 3. Paste the exact message (replacing anything in the box) and send.
+        # 3. Paste the message (replacing anything in the box) and send.
         [System.Windows.Forms.Clipboard]::SetText($message)
         [System.Windows.Forms.SendKeys]::SendWait('^a')
         [System.Windows.Forms.SendKeys]::SendWait('^v')
@@ -200,9 +323,11 @@ function Send-Prompt([string]$message, [string]$target) {
 
 if ($PSBoundParameters.ContainsKey('SendOnce')) {
     $cfg = Load-Config
+    $acc = if ($Account) { $cfg.accounts | Where-Object { $_.name -eq $Account } | Select-Object -First 1 } else { $cfg.accounts[0] }
+    if (-not $acc) { "failed: no account named '$Account'"; exit 1 }
     try {
-        Send-Prompt $SendOnce $cfg.target
-        Write-Log "Sent (one-shot) to '$($cfg.target)': $SendOnce"
+        Send-Prompt $acc $SendOnce
+        Write-Log "Sent (one-shot) to $($acc.name): $SendOnce"
         'sent'
         exit 0
     } catch {
@@ -214,12 +339,11 @@ if ($PSBoundParameters.ContainsKey('SendOnce')) {
 
 # ---------------------------------------------------------------- single instance
 
+# Opening the app again just shows the window of the one already running.
 $createdNew = $false
 $mutex = New-Object System.Threading.Mutex($true, 'Local\ChatGPTAutoPrompter', [ref]$createdNew)
-if (-not $createdNew) {
-    [void][System.Windows.Forms.MessageBox]::Show('ChatGPT Auto Prompter is already running (check the tray, near the clock).', $AppName)
-    exit 0
-}
+$showSignal = New-Object System.Threading.EventWaitHandle($false, 'AutoReset', 'Local\DotPrompterShow')
+if (-not $createdNew) { [void]$showSignal.Set(); exit 0 }
 
 # ---------------------------------------------------------------- startup shortcut
 
@@ -237,201 +361,378 @@ function Set-StartWithWindows([bool]$on) {
     }
 }
 
-# ---------------------------------------------------------------- UI
+# ---------------------------------------------------------------- window
 
-[System.Windows.Forms.Application]::EnableVisualStyles()
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+[void][AP]::SetCurrentProcessExplicitAppUserModelID('DotPrompter')   # own taskbar icon, not PowerShell's
+
 $cfg = Load-Config
+$script:Current    = $null    # account shown on the right
+$script:Loading    = $false   # true while filling the fields, so that isn't taken for an edit
+$script:Dirty      = $false
+$script:Sending    = $false
+$script:Quitting   = $false
+$script:OnDialogOk = $null
 
-$font = New-Object System.Drawing.Font('Segoe UI', 10)
-$form = New-Object System.Windows.Forms.Form
-$form.Text = $AppName
-$form.ClientSize = New-Object System.Drawing.Size(560, 560)
-$form.MinimumSize = New-Object System.Drawing.Size(480, 480)
-$form.StartPosition = 'CenterScreen'
-$form.Font = $font
-$form.Icon = [System.Drawing.SystemIcons]::Information
-
-function Add-Label($text, $x, $y) {
-    $l = New-Object System.Windows.Forms.Label
-    $l.Text = $text; $l.AutoSize = $true; $l.Location = New-Object System.Drawing.Point($x, $y)
-    $form.Controls.Add($l); return $l
+$app = New-Object System.Windows.Application
+$app.ShutdownMode = 'OnExplicitShutdown'
+$xaml = [IO.File]::ReadAllText((Join-Path $AppDir 'Window.xaml'))
+$window = [System.Windows.Markup.XamlReader]::Parse($xaml)
+$window.FontFamily = New-Object System.Windows.Media.FontFamily((New-Object Uri("$AppDir\fonts\")), './#Roboto, Segoe UI')
+$ui = @{}
+foreach ($m in [regex]::Matches($xaml, 'x:Name="(\w+)"')) {
+    $el = $window.FindName($m.Groups[1].Value)   # null for names inside control templates
+    if ($el) { $ui[$m.Groups[1].Value] = $el }
 }
+$ui.StartupCheck.IsChecked = $cfg.startWithWindows
 
-Add-Label 'Message to send (the exact same text every time):' 14 12 | Out-Null
-$txtMsg = New-Object System.Windows.Forms.TextBox
-$txtMsg.Multiline = $true; $txtMsg.ScrollBars = 'Vertical'; $txtMsg.AcceptsReturn = $true
-$txtMsg.Location = New-Object System.Drawing.Point(14, 36)
-$txtMsg.Size = New-Object System.Drawing.Size(532, 110)
-$txtMsg.Anchor = 'Top,Left,Right'
-$txtMsg.Text = $cfg.message
-$form.Controls.Add($txtMsg)
+$icon = New-Object System.Drawing.Icon((Join-Path $AppDir 'icon.ico'), 32, 32)
+$window.Icon = [System.Windows.Interop.Imaging]::CreateBitmapSourceFromHIcon($icon.Handle, [System.Windows.Int32Rect]::Empty, [System.Windows.Media.Imaging.BitmapSizeOptions]::FromEmptyOptions())
 
-Add-Label 'Send to chat:' 14 160 | Out-Null
-$txtTarget = New-Object System.Windows.Forms.TextBox
-$txtTarget.Location = New-Object System.Drawing.Point(110, 157); $txtTarget.Width = 120
-$txtTarget.Text = $cfg.target
-$form.Controls.Add($txtTarget)
-
-Add-Label 'Every' 250 160 | Out-Null
-$numInterval = New-Object System.Windows.Forms.NumericUpDown
-$numInterval.Location = New-Object System.Drawing.Point(296, 157); $numInterval.Width = 70
-$numInterval.Minimum = 1; $numInterval.Maximum = 1440; $numInterval.DecimalPlaces = 0
-$numInterval.Value = [decimal][math]::Max(1, [math]::Min(1440, [int]$cfg.intervalMinutes))
-$form.Controls.Add($numInterval)
-Add-Label 'minutes' 372 160 | Out-Null
-
-$chkStartup = New-Object System.Windows.Forms.CheckBox
-$chkStartup.Text = 'Start with Windows and begin sending automatically'
-$chkStartup.AutoSize = $true; $chkStartup.Location = New-Object System.Drawing.Point(14, 194)
-$chkStartup.Checked = [bool]$cfg.startWithWindows
-$form.Controls.Add($chkStartup)
-
-$btnStart = New-Object System.Windows.Forms.Button
-$btnStart.Text = 'Start'; $btnStart.Location = New-Object System.Drawing.Point(14, 228); $btnStart.Size = New-Object System.Drawing.Size(120, 34)
-$form.Controls.Add($btnStart)
-
-$btnNow = New-Object System.Windows.Forms.Button
-$btnNow.Text = 'Send now'; $btnNow.Location = New-Object System.Drawing.Point(144, 228); $btnNow.Size = New-Object System.Drawing.Size(120, 34)
-$form.Controls.Add($btnNow)
-
-$lblStatus = New-Object System.Windows.Forms.Label
-$lblStatus.AutoSize = $true; $lblStatus.Location = New-Object System.Drawing.Point(278, 236)
-$lblStatus.Text = 'Stopped'
-$form.Controls.Add($lblStatus)
-
-Add-Label 'Log:' 14 276 | Out-Null
-$lst = New-Object System.Windows.Forms.ListBox
-$lst.Location = New-Object System.Drawing.Point(14, 298)
-$lst.Size = New-Object System.Drawing.Size(532, 220)
-$lst.Anchor = 'Top,Bottom,Left,Right'
-$lst.HorizontalScrollbar = $true
-$form.Controls.Add($lst)
-$script:LogBox = $lst
-
-$lblHint = New-Object System.Windows.Forms.Label
-$lblHint.AutoSize = $true; $lblHint.Location = New-Object System.Drawing.Point(14, 528)
-$lblHint.Anchor = 'Bottom,Left'
-$lblHint.ForeColor = [System.Drawing.Color]::Gray
-$lblHint.Text = 'Closing this window keeps it running in the tray. Right-click the tray icon to quit.'
-$form.Controls.Add($lblHint)
-
-# ---- tray icon
+# ---- tray
 $tray = New-Object System.Windows.Forms.NotifyIcon
-$tray.Icon = [System.Drawing.SystemIcons]::Information
+$tray.Icon = $icon
 $tray.Text = $AppName
 $tray.Visible = $true
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
-$miShow  = $menu.Items.Add('Open')
-$miStart = $menu.Items.Add('Start')
-$miNow   = $menu.Items.Add('Send now')
+$miShow     = $menu.Items.Add('Open')
+$miStartAll = $menu.Items.Add('Start all')
+$miStopAll  = $menu.Items.Add('Stop all')
 [void]$menu.Items.Add('-')
-$miExit  = $menu.Items.Add('Quit')
+$miExit     = $menu.Items.Add('Quit')
 $tray.ContextMenuStrip = $menu
 
-# ---- state
-$script:Running  = $false
-$script:NextSend = [datetime]::MaxValue
-$script:Sending  = $false
-$script:Quitting = $false
+# ---------------------------------------------------------------- transcript
 
-function Save-FromUI {
-    $cfg.message          = $txtMsg.Text
-    $cfg.target           = $txtTarget.Text.Trim()
-    $cfg.intervalMinutes  = [int]$numInterval.Value
-    $cfg.startWithWindows = $chkStartup.Checked
-    $cfg.autoRunOnOpen    = $chkStartup.Checked
-    Save-Config $cfg
+function Add-Bubble($entry) {
+    # kind is sent (blue, right), example (grey, left), info or error (small centred line)
+    $block = New-Object System.Windows.Controls.TextBlock
+    $block.Text = $entry.text
+    $block.TextWrapping = 'Wrap'
+    if ($entry.kind -in 'sent', 'example') {
+        $row = New-Object System.Windows.Controls.Border
+        $row.CornerRadius = 20
+        $row.Padding = '16,10'
+        $row.Margin = '0,5'
+        $row.MaxWidth = 520
+        $row.Child = $block
+        $row.HorizontalAlignment = if ($entry.kind -eq 'sent') { 'Right' } else { 'Left' }
+        $row.Background = $window.Resources[$(if ($entry.kind -eq 'sent') { 'Blue' } else { 'Raised' })]
+        $row.ToolTip = $entry.time
+    } else {
+        $row = $block
+        $block.Text = "$($entry.time)  $($entry.text)"
+        $block.FontSize = 13
+        $block.TextAlignment = 'Center'
+        $block.Margin = '0,6'
+        $block.Foreground = $window.Resources[$(if ($entry.kind -eq 'error') { 'Red' } else { 'Muted' })]
+    }
+    [void]$ui.Transcript.Children.Add($row)
+    while ($ui.Transcript.Children.Count -gt 200) { $ui.Transcript.Children.RemoveAt(0) }
+    $ui.EmptyText.Visibility = 'Collapsed'
+    $ui.Scroller.ScrollToEnd()
 }
 
-function Do-Send {
+function Add-Entry($acc, [string]$kind, [string]$text) {
+    $entry = [pscustomobject]@{ kind = $kind; text = $text; time = (Get-Date -Format 'HH:mm') }
+    $acc.history.Add($entry)
+    while ($acc.history.Count -gt 200) { $acc.history.RemoveAt(0) }
+    if ($kind -ne 'example') {
+        $prefix = switch ($kind) { 'error' { 'FAILED: ' } 'sent' { 'sent: ' } default { '' } }
+        Write-Log "$($acc.name): $prefix$($text -replace '\s+', ' ')"
+    }
+    if ($acc -eq $script:Current) { Add-Bubble $entry }
+}
+
+# ---------------------------------------------------------------- behaviour
+
+function Get-StatusText($acc) {
+    if (-not $acc.active) { if ($acc.note) { return $acc.note } else { return 'Stopped' } }
+    $left = $acc.nextSend - (Get-Date)
+    if ($left.TotalSeconds -le 0) { return 'Waiting its turn' }
+    if ($left.TotalHours -ge 1) { return 'Next in {0}:{1:00}:{2:00}' -f [math]::Floor($left.TotalHours), $left.Minutes, $left.Seconds }
+    return 'Next in {0}:{1:00}' -f $left.Minutes, $left.Seconds
+}
+
+function Update-Status {
+    foreach ($item in $ui.AccountList.Items) {
+        $acc = $item.Tag.account
+        $item.Tag.name.Text = $acc.name
+        $item.Tag.status.Text = Get-StatusText $acc
+        $item.Tag.dot.Fill = $window.Resources[$(if ($acc.note) { 'Red' } else { 'Blue' })]
+        $item.Tag.dot.Visibility = if ($acc.note -or $acc.active) { 'Visible' } else { 'Hidden' }
+        [System.Windows.Automation.AutomationProperties]::SetName($item, $acc.name)
+    }
+    if (-not $script:Sending) { $ui.StatusText.Text = Get-StatusText $script:Current }
+    $ui.StartButton.Content = if ($script:Current.active) { 'Stop' } else { 'Start' }
+    $ui.StartButton.Background = $window.Resources[$(if ($script:Current.active) { 'Raised' } else { 'Blue' })]
+    $count = @($cfg.accounts | Where-Object { $_.active }).Count
+    $tray.Text = "$AppName ($count of $($cfg.accounts.Count) running)"
+}
+
+function Add-AccountRow($acc) {
+    $dot = New-Object System.Windows.Shapes.Ellipse
+    $dot.Width = 10; $dot.Height = 10; $dot.Margin = '10,0,0,0'
+    [System.Windows.Controls.DockPanel]::SetDock($dot, 'Right')
+    $name = New-Object System.Windows.Controls.TextBlock
+    $name.FontSize = 16
+    $name.TextTrimming = 'CharacterEllipsis'
+    $status = New-Object System.Windows.Controls.TextBlock
+    $status.FontSize = 13
+    $status.Foreground = $window.Resources['Muted']
+    $text = New-Object System.Windows.Controls.StackPanel
+    [void]$text.Children.Add($name); [void]$text.Children.Add($status)
+    $row = New-Object System.Windows.Controls.DockPanel
+    [void]$row.Children.Add($dot); [void]$row.Children.Add($text)
+    $item = New-Object System.Windows.Controls.ListBoxItem
+    $item.Content = $row
+    $item.Tag = @{ account = $acc; name = $name; status = $status; dot = $dot }
+    [void]$ui.AccountList.Items.Add($item)
+    return $item
+}
+
+function Show-Account($acc) {
+    $script:Current = $acc
+    $script:Loading = $true
+    $ui.NameBox.Text = $acc.name
+    $ui.MessageBox.Text = $acc.message
+    $ui.VaryCheck.IsChecked = $acc.autoVary
+    $ui.TargetBox.Text = $acc.target
+    $ui.MinBox.Text = $acc.minMinutes
+    $ui.MaxBox.Text = $acc.maxMinutes
+    $ui.RemoveButton.Visibility = if ($acc.profile) { 'Visible' } else { 'Collapsed' }   # the normal ChatGPT app always stays
+    $script:Loading = $false
+    $ui.Transcript.Children.Clear()
+    $ui.EmptyText.Visibility = 'Visible'
+    foreach ($e in $acc.history) { Add-Bubble $e }
+    Update-Status
+}
+
+function Set-NextSend($acc) {
+    $seconds = $script:Rng.Next([int]$acc.minMinutes * 60, [int]$acc.maxMinutes * 60 + 1)
+    $acc.nextSend = (Get-Date).AddSeconds($seconds)
+}
+
+function Do-Send($acc) {
     if ($script:Sending) { return }
     $script:Sending = $true
-    $lblStatus.Text = 'Sending...'
-    [System.Windows.Forms.Application]::DoEvents()
+    $ui.StatusText.Text = if ($acc -eq $script:Current) { 'Sending...' } else { "Sending for $($acc.name)..." }
+    Wait-Ui 50
     try {
-        Send-Prompt $txtMsg.Text $txtTarget.Text.Trim()
-        Write-Log "Sent to '$($txtTarget.Text.Trim())'"
+        $text = New-UniqueMessage $acc.message $acc.target.Trim() $acc.autoVary $acc.recent
+        Send-Prompt $acc $text
+        $acc.note = ''
+        Add-Entry $acc 'sent' $text
     } catch {
-        Write-Log "FAILED: $($_.Exception.Message)"
-        $tray.ShowBalloonTip(5000, $AppName, "Couldn't send: $($_.Exception.Message)", 'Warning')
+        $acc.note = 'Last send failed'
+        Add-Entry $acc 'error' $_.Exception.Message
+        $tray.ShowBalloonTip(5000, $AppName, "$($acc.name): $($_.Exception.Message)", 'Warning')
     } finally {
+        if ($acc.active) { Set-NextSend $acc }
         $script:Sending = $false
+        Update-Status
     }
 }
 
-function Set-Running([bool]$on) {
-    $script:Running = $on
-    if ($on) {
-        Save-FromUI
-        # Keep the PC and screen awake while running (Windows can't type into a locked/asleep PC).
-        [void][AP]::SetThreadExecutionState([uint32]2147483651)   # ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
-        $btnStart.Text = 'Stop'; $miStart.Text = 'Stop'
-        $txtMsg.ReadOnly = $true; $txtTarget.ReadOnly = $true; $numInterval.Enabled = $false
-        Write-Log "Started: every $([int]$numInterval.Value) min to '$($txtTarget.Text.Trim())'"
-        Do-Send
-        $script:NextSend = (Get-Date).AddMinutes([double]$numInterval.Value)
-    } else {
-        [void][AP]::SetThreadExecutionState([uint32]2147483648)   # ES_CONTINUOUS: back to normal
-        $btnStart.Text = 'Start'; $miStart.Text = 'Start'
-        $txtMsg.ReadOnly = $false; $txtTarget.ReadOnly = $false; $numInterval.Enabled = $true
-        $script:NextSend = [datetime]::MaxValue
-        $lblStatus.Text = 'Stopped'
-        $tray.Text = "$AppName (stopped)"
-        Write-Log 'Stopped'
-    }
+function Set-Active($acc, [bool]$on) {
+    if ($acc.active -eq $on) { return }
+    $acc.active = $on
+    $acc.running = $on
+    $acc.note = ''
+    $acc.nextSend = if ($on) { Get-Date } else { [datetime]::MaxValue }   # first send goes out right away
+    Add-Entry $acc 'info' $(if ($on) { "Started, every $($acc.minMinutes) to $($acc.maxMinutes) min" } else { 'Stopped' })
+    # Keep the PC and screen awake while running (Windows can't type into a locked/asleep PC).
+    $any = @($cfg.accounts | Where-Object { $_.active }).Count -gt 0
+    $flags = if ($any) { 2147483651 } else { 2147483648 }   # ES_CONTINUOUS, plus system + display required
+    [void][AP]::SetThreadExecutionState([uint32]$flags)
+    $script:Dirty = $true
+    Update-Status
 }
 
-$timer = New-Object System.Windows.Forms.Timer
-$timer.Interval = 1000
-$timer.Add_Tick({
-    if (-not $script:Running -or $script:Sending) { return }
-    $now = Get-Date
-    if ($now -ge $script:NextSend) {
-        Do-Send
-        $script:NextSend = (Get-Date).AddMinutes([double]$numInterval.Value)
+function Set-AllActive([bool]$on) { foreach ($a in @($cfg.accounts)) { Set-Active $a $on } }
+
+function Show-Dialog([string]$title, [string]$text, [string]$okText, [bool]$withInput, [scriptblock]$onOk) {
+    $ui.DialogTitle.Text = $title
+    $ui.DialogText.Text = $text
+    $ui.DialogOk.Content = $okText
+    $ui.DialogInput.Text = ''
+    $ui.DialogInput.Visibility = if ($withInput) { 'Visible' } else { 'Collapsed' }
+    $script:OnDialogOk = $onOk
+    $ui.Overlay.Visibility = 'Visible'
+    $ui.Overlay.UpdateLayout()
+    if ($withInput) { [void]$ui.DialogInput.Focus() } else { [void]$ui.DialogCancel.Focus() }
+}
+function Hide-Dialog { $ui.Overlay.Visibility = 'Collapsed'; $script:OnDialogOk = $null }
+
+function Add-Account([string]$name) {
+    $from = $script:Current
+    $acc = New-Account @{
+        name = $name; profile = [guid]::NewGuid().ToString('N').Substring(0, 12)
+        autoVary = $from.autoVary; target = $from.target
+        minMinutes = $from.minMinutes; maxMinutes = $from.maxMinutes
     }
-    $left = $script:NextSend - (Get-Date)
-    if ($left.TotalSeconds -lt 0) { $left = [timespan]::Zero }
-    $txt = 'Running - next send in {0:hh\:mm\:ss}' -f $left
-    $lblStatus.Text = $txt
-    $tray.Text = ("$AppName`n$txt").Substring(0, [math]::Min(63, ("$AppName`n$txt").Length))
-})
-$timer.Start()
+    [void]$cfg.accounts.Add($acc)
+    Save-Config $cfg
+    (Add-AccountRow $acc).IsSelected = $true
+    try {
+        Open-ChatGPT $acc
+        Add-Entry $acc 'info' "Sign in as $name in the ChatGPT window that is opening, then press Start here"
+    } catch { Add-Entry $acc 'error' $_.Exception.Message }
+}
 
-$toggle = { Set-Running (-not $script:Running) }
-$btnStart.Add_Click($toggle)
-$miStart.Add_Click($toggle)
-$btnNow.Add_Click({ Save-FromUI; Do-Send })
-$miNow.Add_Click({ Do-Send })
-$showForm = { $form.Show(); $form.WindowState = 'Normal'; $form.Activate() }
-$miShow.Add_Click($showForm)
-$tray.Add_DoubleClick($showForm)
-$chkStartup.Add_CheckedChanged({
-    try { Set-StartWithWindows $chkStartup.Checked; Save-FromUI
-          Write-Log ($(if ($chkStartup.Checked) { 'Will start with Windows' } else { 'Removed from Windows startup' })) }
-    catch { Write-Log "Startup setting failed: $($_.Exception.Message)" }
-})
-$miExit.Add_Click({ $script:Quitting = $true; $form.Close() })
+function Remove-Account($acc) {
+    if ($script:Sending -or -not $acc.profile) { return }
+    Set-Active $acc $false
+    $dir = Get-ProfileDir $acc
+    $p = Get-ChatGPTProcess $acc
+    if ($p) { & taskkill.exe /PID $p.Id /T /F | Out-Null; Wait-Ui 1500 }
+    $cfg.accounts.Remove($acc)
+    Save-Config $cfg
+    $ui.AccountList.SelectedIndex = 0
+    foreach ($item in @($ui.AccountList.Items)) { if ($item.Tag.account -eq $acc) { $ui.AccountList.Items.Remove($item) } }
+    Wait-Ui 50
+    try {
+        if (Test-Path $dir) { [AP]::DeleteTree("\\?\$dir") }
+        Add-Entry $script:Current 'info' "$($acc.name) was removed"
+    } catch { Add-Entry $script:Current 'error' "$($acc.name) was removed, but some files are still in ${dir}: $($_.Exception.Message)" }
+}
 
-$form.Add_FormClosing({
+function Save-Range([bool]$minChanged) {
+    # Runs when a minutes box loses focus; anything that isn't a number goes back to the old value.
+    $acc = $script:Current
+    $min = 0; $max = 0
+    if (-not [int]::TryParse($ui.MinBox.Text, [ref]$min)) { $min = $acc.minMinutes }
+    if (-not [int]::TryParse($ui.MaxBox.Text, [ref]$max)) { $max = $acc.maxMinutes }
+    $min = Limit-Minutes $min; $max = Limit-Minutes $max
+    if ($min -gt $max) { if ($minChanged) { $max = $min } else { $min = $max } }
+    $ui.MinBox.Text = $min; $ui.MaxBox.Text = $max
+    if ($min -eq $acc.minMinutes -and $max -eq $acc.maxMinutes) { return }
+    $acc.minMinutes = $min; $acc.maxMinutes = $max
+    if ($acc.active -and $acc.nextSend -gt (Get-Date)) { Set-NextSend $acc }
+    $script:Dirty = $true
+    Update-Status
+}
+
+# Edits apply straight away, including while running.
+$ui.NameBox.Add_TextChanged({
+    if (-not $script:Loading -and $ui.NameBox.Text.Trim()) { $script:Current.name = $ui.NameBox.Text.Trim(); $script:Dirty = $true; Update-Status }
+})
+$ui.MessageBox.Add_TextChanged({ if (-not $script:Loading) { $script:Current.message = $ui.MessageBox.Text; $script:Dirty = $true } })
+$ui.TargetBox.Add_TextChanged({ if (-not $script:Loading) { $script:Current.target = $ui.TargetBox.Text; $script:Dirty = $true } })
+$varyChanged = { if (-not $script:Loading) { $script:Current.autoVary = [bool]$ui.VaryCheck.IsChecked; $script:Dirty = $true } }
+$ui.VaryCheck.Add_Checked($varyChanged)
+$ui.VaryCheck.Add_Unchecked($varyChanged)
+$ui.MinBox.Add_LostKeyboardFocus({ Save-Range $true })
+$ui.MaxBox.Add_LostKeyboardFocus({ Save-Range $false })
+
+$ui.AccountList.Add_SelectionChanged({
+    if ($ui.AccountList.SelectedItem) { Show-Account $ui.AccountList.SelectedItem.Tag.account }
+})
+$ui.AddButton.Add_Click({
+    Show-Dialog 'Add account' 'Whose account is it? A separate ChatGPT window will open for them to sign in to.' 'Add' $true {
+        $name = $ui.DialogInput.Text.Trim()
+        if (-not $name) { return }
+        if ($cfg.accounts | Where-Object { $_.name -eq $name }) { $ui.DialogText.Text = "There is already an account called $name."; return }
+        Hide-Dialog
+        Add-Account $name
+    }
+})
+$ui.RemoveButton.Add_Click({
+    Show-Dialog "Remove $($script:Current.name)?" 'This closes their ChatGPT window and deletes their sign-in and local ChatGPT files from this PC. Their account itself is not affected.' 'Remove' $false {
+        Hide-Dialog
+        Remove-Account $script:Current
+    }
+})
+$ui.DialogOk.Add_Click({ if ($script:OnDialogOk) { & $script:OnDialogOk } })
+$ui.DialogCancel.Add_Click({ Hide-Dialog })
+$ui.Overlay.Add_KeyDown({ param($s, $e) if ($e.Key -eq 'Escape') { Hide-Dialog } })
+$ui.DialogInput.Add_KeyDown({ param($s, $e) if ($e.Key -eq 'Return' -and $script:OnDialogOk) { $e.Handled = $true; & $script:OnDialogOk } })
+
+$ui.StartAllButton.Add_Click({ Set-AllActive $true })
+$ui.StopAllButton.Add_Click({ Set-AllActive $false })
+$ui.StartButton.Add_Click({ Set-Active $script:Current (-not $script:Current.active) })
+$ui.SendButton.Add_Click({ Do-Send $script:Current })
+$ui.OpenButton.Add_Click({ try { Show-ChatGPT $script:Current } catch { Add-Entry $script:Current 'error' $_.Exception.Message } })
+$ui.DefaultButton.Add_Click({
+    # Replacing the selection, rather than setting Text, keeps Ctrl+Z working.
+    $ui.MessageBox.SelectAll()
+    $ui.MessageBox.SelectedText = $AccountDefaults.message
+    $ui.MessageBox.Select($ui.MessageBox.Text.Length, 0)
+})
+$ui.ExamplesButton.Add_Click({
+    $acc = $script:Current
+    $samples = 1..4 | ForEach-Object { New-MessageVariant $acc.message $acc.target.Trim() $acc.autoVary }
+    Add-Entry $acc 'example' ("Examples (not sent)`n`n" + ($samples -join "`n`n"))
+})
+$startupChanged = {
+    try {
+        $on = [bool]$ui.StartupCheck.IsChecked
+        Set-StartWithWindows $on
+        $cfg.startWithWindows = $on
+        $script:Dirty = $true
+    } catch { Add-Entry $script:Current 'error' "Startup setting failed: $($_.Exception.Message)" }
+}
+$ui.StartupCheck.Add_Checked($startupChanged)
+$ui.StartupCheck.Add_Unchecked($startupChanged)
+
+# ---- title bar
+$ui.MinButton.Add_Click({ $window.WindowState = 'Minimized' })
+$ui.MaxButton.Add_Click({ $window.WindowState = if ($window.WindowState -eq 'Maximized') { 'Normal' } else { 'Maximized' } })
+$ui.CloseButton.Add_Click({ $window.Close() })
+$window.Add_StateChanged({
+    $max = $window.WindowState -eq 'Maximized'
+    $ui.Root.Margin = if ($max) { '7' } else { '0' }   # a maximized window hangs slightly off screen
+    $ui.MaxButton.Content = [string][char]$(if ($max) { 0xE923 } else { 0xE922 })
+})
+$window.Add_Closing({
     param($s, $e)
-    if (-not $script:Quitting -and $e.CloseReason -eq 'UserClosing') {
-        $e.Cancel = $true
-        $form.Hide()
-        $tray.ShowBalloonTip(3000, $AppName, 'Still running here. Right-click this icon to quit.', 'Info')
-        return
-    }
-    Save-FromUI
+    if ($script:Quitting) { return }
+    $e.Cancel = $true
+    $window.Hide()
+    $tray.ShowBalloonTip(3000, $AppName, 'Still running here. Right-click this icon to quit.', 'Info')
+})
+
+function Show-Window { $window.Show(); if ($window.WindowState -eq 'Minimized') { $window.WindowState = 'Normal' }; [void]$window.Activate() }
+function Close-App {
+    $script:Quitting = $true
+    if ($script:Sending) { return }   # the timer finishes the job once the send is done
+    Save-Config $cfg
     [void][AP]::SetThreadExecutionState([uint32]2147483648)
     $timer.Stop()
     $tray.Visible = $false
     $tray.Dispose()
+    $app.Shutdown()
+}
+$miShow.Add_Click({ Show-Window })
+$tray.Add_DoubleClick({ Show-Window })
+$miStartAll.Add_Click({ Set-AllActive $true })
+$miStopAll.Add_Click({ Set-AllActive $false })
+$miExit.Add_Click({ Close-App })
+$app.Add_SessionEnding({ $script:Quitting = $true; Save-Config $cfg })
+$app.Add_DispatcherUnhandledException({ param($s, $e) $e.Handled = $true; Write-Log "ERROR: $($e.Exception.Message)" })
+
+$timer = New-Object System.Windows.Threading.DispatcherTimer
+$timer.Interval = [timespan]::FromSeconds(1)
+$timer.Add_Tick({
+    if ($showSignal.WaitOne(0)) { Show-Window }
+    if ($script:Sending) { return }
+    if ($script:Quitting) { Close-App; return }
+    if ($script:Dirty) { $script:Dirty = $false; Save-Config $cfg }
+    # One account per tick, longest-waiting first: they share the keyboard and clipboard.
+    $now = Get-Date
+    $due = $cfg.accounts | Where-Object { $_.active -and $_.nextSend -le $now } | Sort-Object nextSend | Select-Object -First 1
+    if ($due) { Do-Send $due }
+    Update-Status
 })
 
+$script:Current = $cfg.accounts[0]
+foreach ($a in $cfg.accounts) { [void](Add-AccountRow $a) }
+$ui.AccountList.SelectedIndex = 0
 Write-Log 'App opened'
-if ($AutoStart -or $cfg.autoRunOnOpen) {
-    $form.Add_Shown({ Set-Running $true; if ($AutoStart) { $form.Hide() } })
+if ($AutoStart -or $cfg.startWithWindows) {
+    foreach ($a in @($cfg.accounts | Where-Object { $_.running })) { Set-Active $a $true }
 }
-
-[System.Windows.Forms.Application]::Run($form)
+if (-not $AutoStart) { $window.Show() }
+$timer.Start()
+[void]$app.Run()
 $mutex.ReleaseMutex()
