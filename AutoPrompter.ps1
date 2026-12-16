@@ -21,6 +21,7 @@ $AppName    = 'Dot Prompter'
 
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing, UIAutomationClient, UIAutomationTypes, WindowsBase
 . (Join-Path $AppDir 'Variations.ps1')
+. (Join-Path $AppDir 'Background.ps1')
 
 Add-Type @"
 using System;
@@ -42,10 +43,16 @@ public static class AP {
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, uint d, UIntPtr e);
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int hgt, uint flags);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT p);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
 
     public static bool Focus(IntPtr h) {
         if (IsIconic(h)) ShowWindow(h, 9);            // SW_RESTORE
+        // Extra copies sometimes open far off screen, next to where a minimized window is parked.
+        if (MonitorFromWindow(h, 0) == IntPtr.Zero) SetWindowPos(h, IntPtr.Zero, 80, 80, 1100, 760, 0x0014);   // NOZORDER | NOACTIVATE
         IntPtr fg = GetForegroundWindow();
         uint fgThread = GetWindowThreadProcessId(fg, IntPtr.Zero);
         uint me = GetCurrentThreadId();
@@ -66,7 +73,10 @@ public static class AP {
         Directory.Delete(dir);
     }
 
-    public static void Click(int x, int y) {
+    // Only clicks if that spot really belongs to the given window, never on whatever else is there.
+    public static void Click(IntPtr h, int x, int y) {
+        POINT at; at.X = x; at.Y = y;
+        if (GetAncestor(WindowFromPoint(at), 2) != h) return;
         POINT old; GetCursorPos(out old);
         SetCursorPos(x, y);
         mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);   // left down
@@ -179,6 +189,33 @@ function Find-Element($root, $cond, [int]$tries = 6) {
     return $null
 }
 
+function Find-MessageBox($root, [int]$tries = 10) {
+    # The class is 'ProseMirror', or 'ProseMirror ProseMirror-focused' while the box has the cursor.
+    for ($i = 0; $i -lt $tries; $i++) {
+        foreach ($el in $root.FindAll($Scope::Descendants, (New-Cond $UIA::ControlTypeProperty $CT::Edit))) {
+            if ($el.Current.ClassName -match '\bProseMirror\b') { return $el }
+        }
+        Start-Sleep -Milliseconds 700
+    }
+    return $null
+}
+
+function Wait-BoxText($root, [string]$message, [bool]$present) {
+    # Waits up to 3 seconds for the message to show up in (or leave) the box. Letters and digits only,
+    # since ChatGPT may restyle quotes, lists and line breaks.
+    $want = $message -replace '[^\p{L}\p{N}]', ''
+    for ($i = 0; $i -lt 12; $i++) {
+        $box = Find-MessageBox $root 1
+        if ($box) {
+            $text = $box.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern).DocumentRange.GetText(-1)
+            $has = ($text -replace '[^\p{L}\p{N}]', '').Contains($want)
+            if ($has -eq $present) { return $true }
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    return $false
+}
+
 function Wait-Ui([int]$ms) {
     $until = (Get-Date).AddMilliseconds($ms)
     while ((Get-Date) -lt $until) {
@@ -220,11 +257,18 @@ function Open-ChatGPT($acc) {
     try {
         $env:CODEX_ELECTRON_USER_DATA_PATH = $dir
         $env:CODEX_HOME = $codexHome
-        Start-Process -FilePath $alias -ArgumentList "--user-data-dir=`"$dir`" --force-renderer-accessibility"
+        # Without the last three flags, ChatGPT stops loading whenever another window covers it.
+        Start-Process -FilePath $alias -ArgumentList ("--user-data-dir=`"$dir`" --remote-debugging-port=0" +   # used by Background.ps1
+            ' --disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows --disable-renderer-backgrounding')
     } finally {
         $env:CODEX_ELECTRON_USER_DATA_PATH = $null
         $env:CODEX_HOME = $oldHome
     }
+}
+
+function Send-Message($acc, [string]$message) {
+    # Added accounts send invisibly. The normal ChatGPT app can't be given the launch flag that needs, so it is brought to the front.
+    if ($acc.profile) { Send-InBackground $acc $message } else { Send-Prompt $acc $message }
 }
 
 function Show-ChatGPT($acc) {
@@ -273,18 +317,17 @@ function Send-Prompt($acc, [string]$message) {
         # 1. Open the target chat from the sidebar (e.g. "Dot").
         if (-not [string]::IsNullOrWhiteSpace($target)) {
             $item = Find-Element $root (And-Cond (New-Cond $UIA::ControlTypeProperty $CT::ListItem) (New-Cond $UIA::NameProperty $target))
-            if (-not $item) { throw "Couldn't find '$target' in $($acc.name)'s ChatGPT sidebar. Is that account signed in?" }
+            if (-not $item) { throw "Couldn't find '$target' in $($acc.name)'s ChatGPT sidebar. Open that window and check it is signed in and past the welcome screens." }
             $btn = $item.FindFirst($Scope::Descendants, (New-Cond $UIA::ControlTypeProperty $CT::Button))
             if (-not $btn) { $btn = $item }
             $inv = $null
             if ($btn.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$inv)) { $inv.Invoke() }
-            else { $r = $btn.Current.BoundingRectangle; [AP]::Click([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)) }
+            else { $r = $btn.Current.BoundingRectangle; [AP]::Click($hwnd, [int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)) }
             Start-Sleep -Milliseconds 1200
         }
 
         # 2. Find the message box and give it keyboard focus.
-        $editCond = And-Cond (New-Cond $UIA::ControlTypeProperty $CT::Edit) (New-Cond $UIA::ClassNameProperty 'ProseMirror')
-        $edit = Find-Element $root $editCond
+        $edit = Find-MessageBox $root
         if (-not $edit) { throw "Couldn't find the message box in ChatGPT." }
 
         [void][AP]::Focus($hwnd)
@@ -292,7 +335,7 @@ function Send-Prompt($acc, [string]$message) {
         Start-Sleep -Milliseconds 250
         if ([AP]::GetForegroundWindow() -ne $hwnd -or -not $UIA::FocusedElement.Current.ClassName.Contains('ProseMirror')) {
             $r = $edit.Current.BoundingRectangle
-            [AP]::Click([int]($r.X + 40), [int]($r.Y + $r.Height / 2))
+            [AP]::Click($hwnd, [int]($r.X + 40), [int]($r.Y + $r.Height / 2))
             Start-Sleep -Milliseconds 300
         }
 
@@ -303,11 +346,17 @@ function Send-Prompt($acc, [string]$message) {
 
         # 3. Paste the message (replacing anything in the box) and send.
         [System.Windows.Forms.Clipboard]::SetText($message)
-        [System.Windows.Forms.SendKeys]::SendWait('^a')
-        [System.Windows.Forms.SendKeys]::SendWait('^v')
-        Start-Sleep -Milliseconds 350
+        $pasted = $false
+        for ($try = 0; $try -lt 3 -and -not $pasted; $try++) {
+            if ([AP]::GetForegroundWindow() -ne $hwnd) { throw 'Another window took the focus; nothing was sent.' }
+            [System.Windows.Forms.SendKeys]::SendWait('^a')
+            [System.Windows.Forms.SendKeys]::SendWait('^v')
+            $pasted = Wait-BoxText $root $message $true
+        }
+        if (-not $pasted) { throw 'The message did not appear in the box; nothing was sent.' }
+        if ([AP]::GetForegroundWindow() -ne $hwnd) { throw 'Another window took the focus; the message was typed but not sent.' }
         [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
-        Start-Sleep -Milliseconds 600
+        if (-not (Wait-BoxText $root $message $false)) { throw 'ChatGPT did not accept the message; it is still in the box.' }
     }
     finally {
         try {
@@ -326,7 +375,7 @@ if ($PSBoundParameters.ContainsKey('SendOnce')) {
     $acc = if ($Account) { $cfg.accounts | Where-Object { $_.name -eq $Account } | Select-Object -First 1 } else { $cfg.accounts[0] }
     if (-not $acc) { "failed: no account named '$Account'"; exit 1 }
     try {
-        Send-Prompt $acc $SendOnce
+        Send-Message $acc $SendOnce
         Write-Log "Sent (one-shot) to $($acc.name): $SendOnce"
         'sent'
         exit 0
@@ -500,7 +549,7 @@ function Show-Account($acc) {
     $ui.TargetBox.Text = $acc.target
     $ui.MinBox.Text = $acc.minMinutes
     $ui.MaxBox.Text = $acc.maxMinutes
-    $ui.RemoveButton.Visibility = if ($acc.profile) { 'Visible' } else { 'Collapsed' }   # the normal ChatGPT app always stays
+    $ui.RemoveButton.Visibility = if ($cfg.accounts.Count -gt 1) { 'Visible' } else { 'Collapsed' }
     $script:Loading = $false
     $ui.Transcript.Children.Clear()
     $ui.EmptyText.Visibility = 'Visible'
@@ -520,7 +569,7 @@ function Do-Send($acc) {
     Wait-Ui 50
     try {
         $text = New-UniqueMessage $acc.message $acc.target.Trim() $acc.autoVary $acc.recent
-        Send-Prompt $acc $text
+        Send-Message $acc $text
         $acc.note = ''
         Add-Entry $acc 'sent' $text
     } catch {
@@ -541,9 +590,11 @@ function Set-Active($acc, [bool]$on) {
     $acc.note = ''
     $acc.nextSend = if ($on) { Get-Date } else { [datetime]::MaxValue }   # first send goes out right away
     Add-Entry $acc 'info' $(if ($on) { "Started, every $($acc.minMinutes) to $($acc.maxMinutes) min" } else { 'Stopped' })
-    # Keep the PC and screen awake while running (Windows can't type into a locked/asleep PC).
-    $any = @($cfg.accounts | Where-Object { $_.active }).Count -gt 0
-    $flags = if ($any) { 2147483651 } else { 2147483648 }   # ES_CONTINUOUS, plus system + display required
+    # Keep the PC awake while anything runs, and the screen too if the normal app is running (it can't be typed into when locked).
+    $running = @($cfg.accounts | Where-Object { $_.active })
+    $flags = 2147483648                                                         # ES_CONTINUOUS: back to normal
+    if ($running.Count) { $flags += 1 }                                              # ES_SYSTEM_REQUIRED
+    if ($running | Where-Object { -not $_.profile }) { $flags += 2 }                 # ES_DISPLAY_REQUIRED
     [void][AP]::SetThreadExecutionState([uint32]$flags)
     $script:Dirty = $true
     Update-Status
@@ -581,18 +632,18 @@ function Add-Account([string]$name) {
 }
 
 function Remove-Account($acc) {
-    if ($script:Sending -or -not $acc.profile) { return }
+    if ($script:Sending -or $cfg.accounts.Count -lt 2) { return }
     Set-Active $acc $false
-    $dir = Get-ProfileDir $acc
-    $p = Get-ChatGPTProcess $acc
+    $dir = Get-ProfileDir $acc   # empty for the normal ChatGPT app, which is only taken off the list
+    $p = if ($dir) { Get-ChatGPTProcess $acc }
     if ($p) { & taskkill.exe /PID $p.Id /T /F | Out-Null; Wait-Ui 1500 }
     $cfg.accounts.Remove($acc)
     Save-Config $cfg
-    $ui.AccountList.SelectedIndex = 0
     foreach ($item in @($ui.AccountList.Items)) { if ($item.Tag.account -eq $acc) { $ui.AccountList.Items.Remove($item) } }
+    $ui.AccountList.SelectedIndex = 0
     Wait-Ui 50
     try {
-        if (Test-Path $dir) { [AP]::DeleteTree("\\?\$dir") }
+        if ($dir -and (Test-Path $dir)) { [AP]::DeleteTree("\\?\$dir") }
         Add-Entry $script:Current 'info' "$($acc.name) was removed"
     } catch { Add-Entry $script:Current 'error' "$($acc.name) was removed, but some files are still in ${dir}: $($_.Exception.Message)" }
 }
@@ -638,7 +689,9 @@ $ui.AddButton.Add_Click({
     }
 })
 $ui.RemoveButton.Add_Click({
-    Show-Dialog "Remove $($script:Current.name)?" 'This closes their ChatGPT window and deletes their sign-in and local ChatGPT files from this PC. Their account itself is not affected.' 'Remove' $false {
+    $text = if ($script:Current.profile) { 'This closes their ChatGPT window and deletes their sign-in and local ChatGPT files from this PC. Their account itself is not affected.' }
+            else { 'This only takes it off this list. Your normal ChatGPT app stays signed in and nothing is deleted.' }
+    Show-Dialog "Remove $($script:Current.name)?" $text 'Remove' $false {
         Hide-Dialog
         Remove-Account $script:Current
     }

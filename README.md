@@ -30,14 +30,16 @@ New accounts start with the default message. If you change or delete it, press *
 
 Each added account runs its own copy of the ChatGPT app with its own data folder, so sign-ins never mix. The folders are in `DotPrompter\accounts` in your user folder; set `accountsFolder` in `config.json` to move them (not into AppData). They hold sign-ins, so don't share them.
 
-To send, it uses Windows UI Automation to open the chat in that account's window, paste the message and press Enter. Afterwards it restores your clipboard and the window you were using. Accounts that are due together take turns. It needs Windows PowerShell 5.1, which comes with Windows, and nothing else.
+Added accounts send in the background: the app talks to that account's ChatGPT page directly, so its window can stay minimized and your keyboard, mouse, clipboard and focus are left alone. This uses Chromium's DevTools connection on a random port that only this PC can reach. Any program running on this PC could use it while that window is open, so don't use this on a computer you don't trust.
+
+"My account", the normal ChatGPT app, can't work that way. It is brought to the front for a few seconds while the message is pasted and sent, then your clipboard and window are restored. To avoid that, use **Add account** for yourself too and remove "My account" from the list. Accounts that are due together take turns. It needs Windows PowerShell 5.1, which comes with Windows, and nothing else.
 
 ## Notes
 
 - Each account's sends count toward that account's own ChatGPT limits.
 - OpenAI's terms don't allow sharing accounts or getting around limits, and an account can be suspended for it. Get each person's OK first. Random waits and wording are for variety, not protection.
-- The PC has to stay on and unlocked. The app keeps it awake while running.
-- Each send brings a ChatGPT window to the front for a few seconds.
+- The PC has to stay on; the app keeps it awake while running. "My account" also needs it unlocked.
+- A new account has to be clicked through ChatGPT's welcome screens once before it can send.
 - Each extra account uses a few hundred MB of disk, plus memory while its window is open.
 - Running several copies of ChatGPT is not an official feature, so an app update could break it.
 
